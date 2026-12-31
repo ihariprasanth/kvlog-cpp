@@ -5,6 +5,7 @@
 #include <array>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -79,11 +80,11 @@ MiniLsmStore::MiniLsmStore(std::filesystem::path dir, Config cfg)
 void MiniLsmStore::replay_wal() {
     if (!std::filesystem::exists(wal_path_)) return;
     std::ifstream in(wal_path_, std::ios::binary);
-    if (!in) return;
+    if (!in) throw std::runtime_error("Failed to open WAL for recovery: " + wal_path_.string());
     const std::uint64_t fsize = std::filesystem::file_size(wal_path_);
     std::uint64_t off = 0;
     std::array<std::uint8_t, kWalHdr> hdr{};
-    while (off + kWalHdr <= fsize) {
+    while (fsize - off >= kWalHdr) {
         in.seekg(static_cast<std::streamoff>(off));
         if (!in.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(kWalHdr))) break;
         if (hdr[0] != kMagic) break;
@@ -91,7 +92,8 @@ void MiniLsmStore::replay_wal() {
         const std::uint32_t klen = get_u32(hdr.data() + 5);
         const std::uint32_t vlen = get_u32(hdr.data() + 9);
         const std::uint8_t flag = hdr[13];
-        if (klen == 0 || (flag != kFlagPut && flag != kFlagTombstone) || off + kWalHdr + klen + vlen > fsize) break;
+        const auto record_size = static_cast<std::uint64_t>(kWalHdr) + klen + vlen;
+        if (klen == 0 || (flag != kFlagPut && flag != kFlagTombstone) || record_size > fsize - off) break;
 
         std::string key(klen, '\0');
         std::string val(vlen, '\0');
@@ -99,7 +101,7 @@ void MiniLsmStore::replay_wal() {
         if (vlen > 0 && !in.read(val.data(), static_cast<std::streamsize>(vlen))) break;
 
         std::string buf;
-        buf.reserve(9 + klen + vlen);
+        buf.reserve(9 + static_cast<std::size_t>(klen) + vlen);
         buf.append(reinterpret_cast<const char*>(hdr.data() + 5), 9);
         buf.append(key);
         buf.append(val);
@@ -112,11 +114,22 @@ void MiniLsmStore::replay_wal() {
             memtable_[key] = std::nullopt;
             memtable_bytes_ += key.size();
         }
-        off += kWalHdr + klen + vlen;
+        off += record_size;
     }
+    if (in.bad()) throw std::runtime_error("Failed reading WAL during recovery: " + wal_path_.string());
+    in.close();
+    // Appending after an invalid tail would hide future records on the next
+    // replay. Keep the CRC-validated prefix, as Bitcask recovery does.
+    if (off < fsize) std::filesystem::resize_file(wal_path_, off);
 }
 
 void MiniLsmStore::append_wal(const std::string& key, const std::string& value, std::uint8_t flag) {
+    if (wal_write_failed_) throw std::runtime_error("WAL write failed; reopen the store before retrying");
+    if (key.empty()) throw std::invalid_argument("Key must not be empty");
+    if (key.size() > std::numeric_limits<std::uint32_t>::max() ||
+        value.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("WAL record key or value is too large");
+    }
     std::array<std::uint8_t, kWalHdr> hdr{};
     hdr[0] = kMagic;
     put_u32(hdr.data() + 5, static_cast<std::uint32_t>(key.size()));
@@ -130,18 +143,43 @@ void MiniLsmStore::append_wal(const std::string& key, const std::string& value, 
     buf.append(value);
     put_u32(hdr.data() + 1, Store::crc32(reinterpret_cast<const std::uint8_t*>(buf.data()), buf.size()));
 
-    std::ofstream out(wal_path_, std::ios::binary | std::ios::app);
-    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(kWalHdr));
-    out.write(key.data(), static_cast<std::streamsize>(key.size()));
-    if (!value.empty()) out.write(value.data(), static_cast<std::streamsize>(value.size()));
-    out.flush();
+    if (!wal_writer_.is_open()) {
+        wal_writer_.clear();
+        wal_writer_.open(wal_path_, std::ios::binary | std::ios::app);
+        if (!wal_writer_) throw std::runtime_error("Failed opening WAL: " + wal_path_.string());
+    }
+    wal_writer_.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(kWalHdr));
+    wal_writer_.write(key.data(), static_cast<std::streamsize>(key.size()));
+    if (!value.empty()) wal_writer_.write(value.data(), static_cast<std::streamsize>(value.size()));
+    // Preserve the old per-mutation flush (to the OS, not fsync) before
+    // updating counters and the memtable.
+    wal_writer_.flush();
+    if (!wal_writer_) {
+        // A partial frame may be on disk. Do not append more records after
+        // it until replay has repaired the tail.
+        wal_write_failed_ = true;
+        wal_writer_.close();
+        throw std::runtime_error("Failed writing WAL: " + wal_path_.string());
+    }
     physical_bytes_written_ += kWalHdr + key.size() + value.size();
 }
 
-void MiniLsmStore::clear_wal() {
-    if (std::filesystem::exists(wal_path_)) {
-        std::filesystem::remove(wal_path_);
+void MiniLsmStore::close_wal_writer() {
+    if (wal_write_failed_) throw std::runtime_error("WAL write failed; reopen the store before retrying");
+    if (wal_writer_.is_open()) {
+        wal_writer_.close();
+        if (!wal_writer_) {
+            wal_write_failed_ = true;
+            throw std::runtime_error("Failed closing WAL: " + wal_path_.string());
+        }
     }
+}
+
+void MiniLsmStore::clear_wal() {
+    // Closing first is essential: an open stream could still refer to an
+    // unlinked inode (POSIX), or prevent removal altogether (Windows).
+    close_wal_writer();
+    std::filesystem::remove(wal_path_);
 }
 
 MiniLsmStore::SSTableMeta MiniLsmStore::write_sstable(
@@ -156,32 +194,46 @@ MiniLsmStore::SSTableMeta MiniLsmStore::write_sstable(
         meta.bloom = BloomFilter(entries.size(), cfg_.bloom_bits_per_key);
     }
 
-    std::ofstream out(meta.path, std::ios::binary | std::ios::trunc);
+    auto temp_path = meta.path;
+    temp_path += ".tmp";
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Failed opening SSTable: " + temp_path.string());
     std::uint64_t off = 0;
-    std::size_t idx = 0;
-    for (const auto& [k, v] : entries) {
-        if (idx == 0) meta.min_key = k;
-        meta.max_key = k;
-        if (idx % kSparseStride == 0) meta.sparse_index.push_back({k, off});
-        if (cfg_.use_bloom) meta.bloom.add(k);
+    // Publish a table only when its complete contents have reached the OS.
+    // In particular, a failed flush must leave the WAL recoverable.
+    try {
+        std::size_t idx = 0;
+        for (const auto& [k, v] : entries) {
+            if (idx == 0) meta.min_key = k;
+            meta.max_key = k;
+            if (idx % kSparseStride == 0) meta.sparse_index.push_back({k, off});
+            if (cfg_.use_bloom) meta.bloom.add(k);
 
-        std::uint8_t rec_hdr[9]{};
-        const std::uint32_t klen = static_cast<std::uint32_t>(k.size());
-        const std::uint32_t vlen = v.has_value() ? static_cast<std::uint32_t>(v->size()) : 0;
-        const std::uint8_t flag = v.has_value() ? kFlagPut : kFlagTombstone;
-        put_u32(rec_hdr, klen);
-        put_u32(rec_hdr + 4, vlen);
-        rec_hdr[8] = flag;
+            std::uint8_t rec_hdr[9]{};
+            const std::uint32_t klen = static_cast<std::uint32_t>(k.size());
+            const std::uint32_t vlen = v.has_value() ? static_cast<std::uint32_t>(v->size()) : 0;
+            const std::uint8_t flag = v.has_value() ? kFlagPut : kFlagTombstone;
+            put_u32(rec_hdr, klen);
+            put_u32(rec_hdr + 4, vlen);
+            rec_hdr[8] = flag;
 
-        out.write(reinterpret_cast<const char*>(rec_hdr), 9);
-        out.write(k.data(), static_cast<std::streamsize>(klen));
-        if (v.has_value() && vlen > 0) {
-            out.write(v->data(), static_cast<std::streamsize>(vlen));
+            out.write(reinterpret_cast<const char*>(rec_hdr), 9);
+            out.write(k.data(), static_cast<std::streamsize>(klen));
+            if (v.has_value() && vlen > 0) {
+                out.write(v->data(), static_cast<std::streamsize>(vlen));
+            }
+            off += 9 + klen + vlen;
+            ++idx;
         }
-        off += 9 + klen + vlen;
-        ++idx;
+        out.close();
+        if (!out) throw std::runtime_error("Failed writing SSTable: " + temp_path.string());
+        std::filesystem::rename(temp_path, meta.path);
+    } catch (...) {
+        if (out.is_open()) out.close();
+        std::error_code ignored;
+        std::filesystem::remove(temp_path, ignored);
+        throw;
     }
-    out.flush();
     meta.file_bytes = off;
     physical_bytes_written_ += off;
     return meta;
@@ -313,10 +365,11 @@ std::vector<std::pair<std::string, std::string>> MiniLsmStore::scan(
 
 void MiniLsmStore::flush() {
     if (memtable_.empty()) return;
+    close_wal_writer();
     sstables_.push_back(write_sstable(memtable_));
+    clear_wal();
     memtable_.clear();
     memtable_bytes_ = 0;
-    clear_wal();
     if (sstables_.size() >= cfg_.compact_trigger_tables) {
         compact();
     }
@@ -335,13 +388,20 @@ void MiniLsmStore::compact() {
         if (!it->second.has_value()) it = merged.erase(it);
         else ++it;
     }
-    for (const auto& sst : sstables_) {
-        std::filesystem::remove(sst.path);
+    // A failed replacement write must not discard the existing tables.
+    // Remove old tables oldest-first only after publishing the replacement.
+    const auto old_count = sstables_.size();
+    if (!merged.empty()) sstables_.push_back(write_sstable(merged));
+    std::size_t removed = 0;
+    try {
+        for (; removed < old_count; ++removed) {
+            std::filesystem::remove(sstables_[removed].path);
+        }
+    } catch (...) {
+        sstables_.erase(sstables_.begin(), sstables_.begin() + removed);
+        throw;
     }
-    sstables_.clear();
-    if (!merged.empty()) {
-        sstables_.push_back(write_sstable(merged));
-    }
+    sstables_.erase(sstables_.begin(), sstables_.begin() + old_count);
     ++compactions_;
 }
 

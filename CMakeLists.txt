@@ -26,3 +26,12 @@ add_test(NAME kvlog_unit_tests COMMAND kvlog_tests)
 add_test(NAME kvlog_cli_scans
          COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:kvlog_cli>
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_scans.cmake)
+
+add_executable(kvlog_lsm_wal_tests tests/test_lsm_wal.cpp)
+target_link_libraries(kvlog_lsm_wal_tests PRIVATE kvlog)
+foreach(test_case IN ITEMS rotation tail open_error rotation_error compact_error)
+  add_test(NAME kvlog_lsm_wal_${test_case} COMMAND kvlog_lsm_wal_tests ${test_case})
+endforeach()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/dev/full")
+  add_test(NAME kvlog_lsm_wal_write_error COMMAND kvlog_lsm_wal_tests write_error)
+endif()

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <string>
@@ -71,6 +72,7 @@ private:
 
     void replay_wal();
     void append_wal(const std::string& key, const std::string& value, std::uint8_t flag);
+    void close_wal_writer();
     void clear_wal();
     SSTableMeta write_sstable(const std::map<std::string, std::optional<std::string>>& entries);
     std::vector<std::pair<std::string, std::optional<std::string>>> read_all_sstable(const SSTableMeta& meta) const;
@@ -78,6 +80,8 @@ private:
 
     std::filesystem::path dir_;
     std::filesystem::path wal_path_;
+    std::ofstream wal_writer_;
+    bool wal_write_failed_ = false;
     Config cfg_;
     std::uint64_t next_id_ = 1;
     std::map<std::string, std::optional<std::string>> memtable_;
